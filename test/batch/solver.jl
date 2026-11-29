@@ -548,6 +548,13 @@ include("fakels.jl")
             ws.obj_val .= obj
             ws.dual_obj .= dobj
             fill!(ws._ls_error, ls)
+            # clear certificate state left over from earlier solves so the
+            # certificate branches of compute_term_gpu! cannot fire
+            fill!(ws.primal_cert_res, typemax(eltype(ws.inf_pr)))
+            fill!(ws.primal_cert_margin, -typemax(eltype(ws.inf_pr)))
+            fill!(ws.dual_cert_res, typemax(eltype(ws.inf_pr)))
+            fill!(ws.dual_cert_bound, typemax(eltype(ws.inf_pr)))
+            fill!(ws.dual_cert_margin, -typemax(eltype(ws.inf_pr)))
         end
         _s(j) = MadNLP.Status(ws._term_gpu[1, j])
 
