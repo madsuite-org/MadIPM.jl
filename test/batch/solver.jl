@@ -445,7 +445,8 @@ include("fakels.jl")
         @test relres(col1(MadNLP.full(w_b)), col1(MadNLP.full(bat.p))) < 1e-12
 
         seq_mu = MadIPM.get_complementarity_measure(seq)
-        MadIPM.get_complementarity_measure!(bat)
+        fill!(bat.workspace.tau, 1.0)
+        MadIPM.get_fraction_to_boundary_step!(bat)  # also computes mu_curr
         @test abs(seq_mu - bat.workspace.mu_curr[1]) < 1e-12
     end
 
@@ -756,7 +757,8 @@ include("fakels.jl")
 
     @testset "free vars: mu = mu_min" begin
         bat = _build_bat(_qp_free())
-        MadIPM.get_complementarity_measure!(bat)
+        fill!(bat.workspace.tau, 1.0)
+        MadIPM.get_fraction_to_boundary_step!(bat)  # also computes mu_curr
         @test bat.workspace.mu_curr[1] == 0.0
         MadIPM.update_barrier!(MadIPM.Mehrotra(), bat, bat.workspace.mu_affine)
         @test bat.workspace.mu_batch[1] == bat.opt.mu_min

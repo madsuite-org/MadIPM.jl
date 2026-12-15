@@ -318,49 +318,65 @@ function compute_term_gpu!(ws::UniformBatchWorkspace{T}, opt) where {T}
     minimum!(ws._any_nonregular_gpu, ws._term_gpu)
 end
 
+# The termination measures of every instance, from four reductions (one per
+# row space: constraints, variables, lower bounds, upper bounds), in one pass.
 function update_termination_criteria!(batch_solver::AbstractBatchMPCSolver{T}) where {T}
     ws = batch_solver.workspace
-    opt = batch_solver.opt
-    bcnt = batch_solver.batch_cnt
     x, xl, xu = batch_solver.x, batch_solver.xl, batch_solver.xu
     zl, zu = batch_solver.zl, batch_solver.zu
-    bs = batch_solver.batch_size
-    nlb, nub = batch_solver.d.nlb, batch_solver.d.nub
+    f = batch_solver.f
 
-    get_inf_pr!(ws.inf_pr, MadNLP.full(batch_solver.c))
-    @. ws.inf_pr /= max(one(T), ws.norm_b)
+    rc = @rowreduce for (ci, yi, bi) in (full(batch_solver.c), full(batch_solver.y), full(batch_solver.rhs))
+        (max(abs(ci)), +(yi * bi), max(abs(yi)), max(abs(bi)), max(abs(ci + bi)))
+    end
+    # dual residual, primal certificate residual, |x|, f'x, |f|
+    rv = @rowreduce for (fi, zli, zui, jl, xi) in (full(f), full(zl), full(zu), full(batch_solver.jacl), MadNLP.primal(x))
+        (max(abs(fi - zli + zui + jl)), max(abs(jl - zli + zui)), max(abs(xi)), +(fi * xi), max(abs(fi)))
+    end
+    # complementarity, zl'xl, |zl|, |xl|, max(0, -x)
+    rl = @rowreduce for (xi, xli, zi) in (lower(x), lower(xl), lower(zl))
+        (max(abs(xi - xli) * zi), +(zi * xli), max(abs(zi)), max(abs(xli)), max(max(zero(xi), -xi)))
+    end
+    # complementarity, zu'xu, |zu|, |xu|, max(0, x)
+    ru = @rowreduce for (xui, xi, zi) in (upper(xu), upper(x), upper(zu))
+        (max(abs(xui - xi) * zi), +(zi * xui), max(abs(zi)), max(abs(xui)), max(max(zero(xi), xi)))
+    end
 
-    get_inf_du!(
-        ws.inf_du,
-        MadNLP.full(batch_solver.f),
-        MadNLP.full(zl),
-        MadNLP.full(zu),
-        MadNLP.full(batch_solver.jacl),
-    )
-    @. ws.inf_du /= max(one(T), ws.norm_c)
+    islp = batch_solver.bcb.nlp.meta.islp
+    @columnwise ws.inf_pr, ws.inf_du, ws.inf_compl, ws.best_complementarity, ws.dual_obj,
+        ws.primal_cert_res, ws.primal_cert_margin, ws.dual_cert_res, ws.dual_cert_bound, ws.dual_cert_margin =
+        _termination_measures(rc, rv, rl, ru, ws.norm_b, ws.norm_c, ws.best_complementarity, islp)
 
-    get_inf_compl!(ws.inf_compl, x, xl, zl, xu, zu, ws.sum_lb, ws.sum_ub, nlb, nub)
-    @. ws.inf_compl /= max(one(T), ws.norm_c)
-    @. ws.best_complementarity = min(ws.best_complementarity, ws.inf_compl)
-
-    dual_objective!(
-        ws.dual_obj,
-        MadNLP.full(batch_solver.y),
-        MadNLP.full(batch_solver.rhs),
-        lower(zl),
-        lower(xl),
-        upper(zu),
-        upper(xu),
-        ws.sum_lb,
-        ws.sum_ub,
-        nlb,
-        nub,
-    )
-
-    update_primal_infeasibility_certificate!(batch_solver)
-    update_dual_infeasibility_certificate!(batch_solver)
-    compute_term_gpu!(ws, opt)
+    compute_term_gpu!(ws, batch_solver.opt)
     return
+end
+
+_termination_measures(rc, rv, rl, ru, norm_b::T, norm_c::T, best::T, islp::Bool) where {T} = begin
+    o = one(T)
+    c_max, yb, y_max, b_max, cb_max = rc
+    du_max, pcert_max, x_max, fx, f_max = rv
+    compl_l, zxl, zl_max, xl_max, xneg_max = rl
+    compl_u, zxu, zu_max, xu_max, xpos_max = ru
+
+    inf_pr = c_max / max(o, norm_b)
+    inf_du = du_max / max(o, norm_c)
+    inf_compl = max(compl_l, compl_u) / max(o, norm_c)
+    dual_obj = -yb + zxl - zxu
+
+    # primal infeasibility certificate (Farkas ray y, zl, zu)
+    cert_norm = max(o, y_max, zl_max, zu_max)
+    data_norm = max(o, b_max, xl_max, xu_max)
+    primal_cert_res = pcert_max / cert_norm
+    primal_cert_margin = dual_obj / (cert_norm * data_norm)
+
+    # dual infeasibility certificate (ray x / max(1, |x|)), LPs only
+    x_scale = max(o, x_max)
+    dual_cert_res = islp ? cb_max / x_scale : typemax(T)
+    dual_cert_bound = islp ? max(xneg_max, xpos_max) / x_scale : typemax(T)
+    dual_cert_margin = islp ? -(fx / x_scale) / max(o, f_max) : -typemax(T)
+
+    return (; inf_pr, inf_du, inf_compl, best_complementarity = min(best, inf_compl), dual_obj,
+            primal_cert_res, primal_cert_margin, dual_cert_res, dual_cert_bound, dual_cert_margin)
 end
 
 function update_termination_status!(batch_solver::AbstractBatchMPCSolver)
@@ -408,20 +424,25 @@ function solve_system!(
     mul!(w, batch_solver.kkt, d, -one(T), one(T))
 
     ws = batch_solver.workspace
-    MadNLP.full(w) .*= ws.active_mask
-    MadNLP.full(p) .*= ws.active_mask
+    _fw, _fp = MadNLP.full(w), MadNLP.full(p)
+    @broadcast_group begin
+        _fw .*= ws.active_mask
+        _fp .*= ws.active_mask
+    end
 
+    # per instance: |residual| / max(1, |rhs|), both max norms
+    norms = @rowreduce for (wi, pi) in (_fw, _fp)
+        (max(abs(wi)), max(abs(pi)))
+    end
     opt = batch_solver.opt
-    check_res = opt.check_residual
-    tol_ls = T(opt.tol_linear_solve)
-    _fw = MadNLP.full(w)
-    _fw .= abs.(_fw)
-    batch_maximum!(ws._norm_gpu_w, _fw)                  # (1,bs) per-instance norm_w
-    _fw .= abs.(MadNLP.full(p))
-    batch_maximum!(ws._norm_gpu_p, _fw)                  # (1,bs) per-instance norm_p
-    @. ws._norm_gpu_w /= max(one(T), ws._norm_gpu_p)    # ratio in-place
-    @. ws._ls_error |= isnan(ws._norm_gpu_w) | (check_res & (ws._norm_gpu_w > tol_ls))
+    @columnwise ws._ls_error = _linear_solve_check(norms, ws._ls_error, opt.check_residual, T(opt.tol_linear_solve))
     return d
+end
+
+# Marks a failed solve from the max norms of the residual and of the right-hand side.
+_linear_solve_check((norm_w, norm_p), err, check_res, tol) = begin
+    ratio = norm_w / max(one(norm_w), norm_p)
+    return (; _ls_error = err | (isnan(ratio) | (check_res & (ratio > tol))))
 end
 
 function increment_k!(batch_solver::AbstractBatchMPCSolver)
@@ -512,11 +533,10 @@ function _bump_failed_regularization!(
         ws.active_mask_cpu[1, j] = one(T)
     end
     copyto!(ws.active_mask, ws.active_mask_cpu)
-    mask = ws.active_mask
-    @. batch_solver.del_w =
-        ifelse(mask == one(T), T(100) * batch_solver.del_w, batch_solver.del_w)
-    @. batch_solver.del_c =
-        ifelse(mask == one(T), T(100) * batch_solver.del_c, batch_solver.del_c)
+    @broadcast_group ws.active_mask begin
+        batch_solver.del_w .*= T(100)
+        batch_solver.del_c .*= T(100)
+    end
     # restore active mask
     # this is required to not throw away any successful factorization that we need later
     _update_active_mask!(batch_solver)
@@ -549,17 +569,10 @@ function apply_step!(batch_solver::AbstractBatchMPCSolver)
     batch_size = batch_solver.batch_size
     nlb, nub = d.nlb, d.nub
 
-    # x += alpha_p * dx
-    MadNLP.full(x) .+= ws.alpha_p .* MadNLP.primal(d)
-
-    # y += alpha_d * d_dual
-    MadNLP.full(y) .+= ws.alpha_d .* MadNLP.dual(d)
-
-    # zl_r += alpha_d * dzl, zu_r += alpha_d * dzu
-    if nlb > 0
+    @broadcast_group begin
+        MadNLP.full(x) .+= ws.alpha_p .* MadNLP.primal(d)
+        MadNLP.full(y) .+= ws.alpha_d .* MadNLP.dual(d)
         lower(zl) .+= ws.alpha_d .* MadNLP.dual_lb(d)
-    end
-    if nub > 0
         upper(zu) .+= ws.alpha_d .* MadNLP.dual_ub(d)
     end
 

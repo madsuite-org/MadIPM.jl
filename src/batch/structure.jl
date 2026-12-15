@@ -38,8 +38,6 @@ struct UniformBatchWorkspace{
     _term_cpu::Matrix{Int64}
     _any_nonregular_gpu::MI64
     _any_nonregular_cpu::Matrix{Int64}
-    _norm_gpu_w::MT
-    _norm_gpu_p::MT
     _ls_error::MI
 
     active_mask::MT
@@ -95,8 +93,6 @@ function UniformBatchWorkspace(
         zeros(Int64, 1, batch_size),  # _term_cpu
         fill!(similar(_proto, Int64, 1, 1), Int64(MadNLP.REGULAR)),  # _any_nonregular_gpu
         fill(Int64(MadNLP.REGULAR), 1, 1),  # _any_nonregular_cpu
-        MT(undef, 1, batch_size),  # _norm_gpu_w
-        MT(undef, 1, batch_size),  # _norm_gpu_p
         fill!(similar(_proto, Int32), zero(Int32)),  # _ls_error
         fill!(MT(undef, 1, batch_size), one(T)),  # active_mask
         ones(T, 1, batch_size),                    # active_mask_cpu

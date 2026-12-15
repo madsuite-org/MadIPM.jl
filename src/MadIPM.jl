@@ -3,6 +3,7 @@ module MadIPM
 using Printf
 using LinearAlgebra
 import SparseArrays
+import Adapt
 import MadNLP
 import MadNLP: full, LDLFactorizations
 import NLPModels
@@ -48,7 +49,6 @@ include("batch/madnlp/callback.jl")
 include("batch/KKT/KKT.jl")
 include("batch/structure.jl")
 include("batch/madnlp/linear_solver.jl")
-include("batch/madnlp/kernels.jl")
 include("batch/madnlp/initialization.jl")
 include("batch/madnlp/nlpmodels.jl")
 include("batch/madipm/kernels.jl")

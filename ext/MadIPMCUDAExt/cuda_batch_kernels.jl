@@ -16,23 +16,6 @@
     end
 end
 
-@inline function _atomic_colreduce!(::typeof(+), out, j, value)
-    Atomix.@atomic out[1, j] += value
-    return
-end
-
-@inline function _atomic_colreduce!(::typeof(min), out, j, value)
-    old = out[1, j]
-    while value < old
-        result = Atomix.@atomicreplace out[1, j] old => value
-        old = result.old
-        if result.success
-            break
-        end
-    end
-    return
-end
-
 function MadNLP._set_con_scale_sparse!(
     con_scale::CuMatrix{T},
     jac_I::CuVector{<:Integer},
@@ -44,165 +27,6 @@ function MadNLP._set_con_scale_sparse!(
         _set_con_scale_kernel!(backend)(con_scale, jac_I, jac_buffer; ndrange=nnzj)
     end
     return con_scale
-end
-
-_ftb_primal_lb_kernel!(alpha_out, dx, x, xb, tau, nrows) = begin
-    bs = size(alpha_out, 2)
-    blockIdx_reduce, j = fldmod1(blockIdx().x, bs)
-    gridDim_reduce = gridDim().x ÷ bs
-    T = eltype(alpha_out)
-    @inbounds if j <= bs
-        a = T(Inf); τ = tau[1, j]
-        i = threadIdx().x + (blockIdx_reduce - 1) * blockDim().x
-        while i <= nrows
-            d = dx[i, j]
-            d < zero(T) && (a = min(a, (-x[i, j] + xb[i, j]) * τ / d))
-            i += blockDim().x * gridDim_reduce
-        end
-        a = CUDACore.reduce_block(min, a, T(Inf), Val(true))
-        threadIdx().x == 1 && _atomic_colreduce!(min, alpha_out, j, a)
-    end
-    return
-end
-
-_ftb_primal_ub_kernel!(alpha_out, dx, x, xb, tau, nrows) = begin
-    bs = size(alpha_out, 2)
-    blockIdx_reduce, j = fldmod1(blockIdx().x, bs)
-    gridDim_reduce = gridDim().x ÷ bs
-    T = eltype(alpha_out)
-    @inbounds if j <= bs
-        a = T(Inf); τ = tau[1, j]
-        i = threadIdx().x + (blockIdx_reduce - 1) * blockDim().x
-        while i <= nrows
-            d = dx[i, j]
-            d > zero(T) && (a = min(a, (-x[i, j] + xb[i, j]) * τ / d))
-            i += blockDim().x * gridDim_reduce
-        end
-        a = CUDACore.reduce_block(min, a, T(Inf), Val(true))
-        threadIdx().x == 1 && _atomic_colreduce!(min, alpha_out, j, a)
-    end
-    return
-end
-
-_ftb_dual_lb_kernel!(alpha_out, dz, z, tau, nrows) = begin
-    bs = size(alpha_out, 2)
-    blockIdx_reduce, j = fldmod1(blockIdx().x, bs)
-    gridDim_reduce = gridDim().x ÷ bs
-    T = eltype(alpha_out)
-    @inbounds if j <= bs
-        a = T(Inf); τ = tau[1, j]
-        i = threadIdx().x + (blockIdx_reduce - 1) * blockDim().x
-        while i <= nrows
-            d = dz[i, j]
-            d < zero(T) && (a = min(a, -z[i, j] * τ / d))
-            i += blockDim().x * gridDim_reduce
-        end
-        a = CUDACore.reduce_block(min, a, T(Inf), Val(true))
-        threadIdx().x == 1 && _atomic_colreduce!(min, alpha_out, j, a)
-    end
-    return
-end
-
-_ftb_dual_ub_kernel!(alpha_out, dz, z, tau, nrows) = begin
-    bs = size(alpha_out, 2)
-    blockIdx_reduce, j = fldmod1(blockIdx().x, bs)
-    gridDim_reduce = gridDim().x ÷ bs
-    T = eltype(alpha_out)
-    @inbounds if j <= bs
-        a = T(Inf); τ = tau[1, j]
-        i = threadIdx().x + (blockIdx_reduce - 1) * blockDim().x
-        while i <= nrows
-            d = dz[i, j]
-            (d < zero(T) && z[i, j] + d < zero(T)) && (a = min(a, -z[i, j] * τ / d))
-            i += blockDim().x * gridDim_reduce
-        end
-        a = CUDACore.reduce_block(min, a, T(Inf), Val(true))
-        threadIdx().x == 1 && _atomic_colreduce!(min, alpha_out, j, a)
-    end
-    return
-end
-
-function _launch_ftb_kernel!(kernel_fn, alpha_out, nrows, srcs...)
-    T = eltype(alpha_out)
-    bs = size(alpha_out, 2)
-    fill!(alpha_out, T(Inf))
-    nrows == 0 && return
-    kernel = @cuda launch=false kernel_fn(alpha_out, srcs..., nrows)
-    config = launch_configuration(kernel.fun)
-    threads = (config.threads ÷ 32) * 32
-    reduce_blocks = min(cld(nrows, threads), max(1, cld(config.blocks, bs)))
-    kernel(alpha_out, srcs..., nrows; threads, blocks = reduce_blocks * bs)
-end
-
-function MadIPM._ftb_primal_lb!(alpha_out::AnyCuMatrix, dx::AnyCuMatrix, x::AnyCuMatrix, xb::AnyCuMatrix, tau::AnyCuMatrix)
-    _launch_ftb_kernel!(_ftb_primal_lb_kernel!, alpha_out, size(dx, 1), dx, x, xb, tau)
-end
-function MadIPM._ftb_primal_ub!(alpha_out::AnyCuMatrix, dx::AnyCuMatrix, x::AnyCuMatrix, xb::AnyCuMatrix, tau::AnyCuMatrix)
-    _launch_ftb_kernel!(_ftb_primal_ub_kernel!, alpha_out, size(dx, 1), dx, x, xb, tau)
-end
-function MadIPM._ftb_dual_lb!(alpha_out::AnyCuMatrix, dz::AnyCuMatrix, z::AnyCuMatrix, tau::AnyCuMatrix)
-    _launch_ftb_kernel!(_ftb_dual_lb_kernel!, alpha_out, size(dz, 1), dz, z, tau)
-end
-function MadIPM._ftb_dual_ub!(alpha_out::AnyCuMatrix, dz::AnyCuMatrix, z::AnyCuMatrix, tau::AnyCuMatrix)
-    _launch_ftb_kernel!(_ftb_dual_ub_kernel!, alpha_out, size(dz, 1), dz, z, tau)
-end
-
-_affine_compl_lb_kernel!(out, x, xl, z, dx, dz, αp, αd, nrows) = begin
-    bs = size(out, 2)
-    blockIdx_reduce, j = fldmod1(blockIdx().x, bs)
-    gridDim_reduce = gridDim().x ÷ bs
-    T = eltype(out)
-    @inbounds if j <= bs
-        s = zero(T); ap = αp[1, j]; ad = αd[1, j]
-        i = threadIdx().x + (blockIdx_reduce - 1) * blockDim().x
-        while i <= nrows
-            s += (x[i,j] + ap * dx[i,j] - xl[i,j]) * (z[i,j] + ad * dz[i,j])
-            i += blockDim().x * gridDim_reduce
-        end
-        s = CUDACore.reduce_block(+, s, zero(T), Val(true))
-        threadIdx().x == 1 && _atomic_colreduce!(+, out, j, s)
-    end
-    return
-end
-
-_affine_compl_ub_kernel!(out, xu, x, z, dx, dz, αp, αd, nrows) = begin
-    bs = size(out, 2)
-    blockIdx_reduce, j = fldmod1(blockIdx().x, bs)
-    gridDim_reduce = gridDim().x ÷ bs
-    T = eltype(out)
-    @inbounds if j <= bs
-        s = zero(T); ap = αp[1, j]; ad = αd[1, j]
-        i = threadIdx().x + (blockIdx_reduce - 1) * blockDim().x
-        while i <= nrows
-            s += (xu[i,j] - (x[i,j] + ap * dx[i,j])) * (z[i,j] + ad * dz[i,j])
-            i += blockDim().x * gridDim_reduce
-        end
-        s = CUDACore.reduce_block(+, s, zero(T), Val(true))
-        threadIdx().x == 1 && _atomic_colreduce!(+, out, j, s)
-    end
-    return
-end
-
-function _launch_reduce_kernel!(kernel_fn, out, nrows, srcs...)
-    T = eltype(out)
-    bs = size(out, 2)
-    fill!(out, zero(T))
-    nrows == 0 && return
-    kernel = @cuda launch=false kernel_fn(out, srcs..., nrows)
-    config = launch_configuration(kernel.fun)
-    threads = (config.threads ÷ 32) * 32
-    reduce_blocks = min(cld(nrows, threads), max(1, cld(config.blocks, bs)))
-    kernel(out, srcs..., nrows; threads, blocks = reduce_blocks * bs)
-end
-
-function MadIPM._affine_compl_lb!(out::AnyCuMatrix, x::AnyCuMatrix, xl::AnyCuMatrix, z::AnyCuMatrix,
-                                   dx::AnyCuMatrix, dz::AnyCuMatrix, αp::AnyCuMatrix, αd::AnyCuMatrix)
-    _launch_reduce_kernel!(_affine_compl_lb_kernel!, out, size(x, 1), x, xl, z, dx, dz, αp, αd)
-end
-
-function MadIPM._affine_compl_ub!(out::AnyCuMatrix, xu::AnyCuMatrix, x::AnyCuMatrix, z::AnyCuMatrix,
-                                   dx::AnyCuMatrix, dz::AnyCuMatrix, αp::AnyCuMatrix, αd::AnyCuMatrix)
-    _launch_reduce_kernel!(_affine_compl_ub_kernel!, out, size(x, 1), xu, x, z, dx, dz, αp, αd)
 end
 
 @inline function _warp_argmin(val::T, idx::Int32) where T
@@ -349,6 +173,7 @@ function MadIPM._mehrotra_step!(
     return
 end
 
+# Two kernels: a variable with both bounds is updated by both.
 @kernel function _reduce_rhs_lb_kernel!(values, @Const(ind_lb), lb_off, @Const(l_diag))
     i, j = @index(Global, NTuple)
     @inbounds values[ind_lb[i], j] -= values[lb_off + i, j] / l_diag[i, j]
@@ -369,23 +194,25 @@ function MadIPM._reduce_rhs_batch!(values::CuMatrix, ind_lb, lb_off, l_diag,
     return
 end
 
-@kernel function _finish_aug_solve_lb_kernel!(values, @Const(ind_lb), lb_off, @Const(l_lower), @Const(l_diag))
-    i, j = @index(Global, NTuple)
-    @inbounds values[lb_off + i, j] = (-values[lb_off + i, j] + l_lower[i, j] * values[ind_lb[i], j]) / l_diag[i, j]
-end
-
-@kernel function _finish_aug_solve_ub_kernel!(values, @Const(ind_ub), ub_off, @Const(u_lower), @Const(u_diag))
-    i, j = @index(Global, NTuple)
-    @inbounds values[ub_off + i, j] = (values[ub_off + i, j] - u_lower[i, j] * values[ind_ub[i], j]) / u_diag[i, j]
+# One thread per bound: the lower bounds, then the upper bounds. Each writes its
+# own row and reads only primal rows, so both run in one kernel.
+@kernel function _finish_aug_solve_kernel!(values, @Const(ind_lb), lb_off, @Const(l_lower), @Const(l_diag),
+                                           @Const(ind_ub), ub_off, @Const(u_lower), @Const(u_diag))
+    k, j = @index(Global, NTuple)
+    nlb = length(ind_lb)
+    @inbounds if k <= nlb
+        values[lb_off + k, j] = (-values[lb_off + k, j] + l_lower[k, j] * values[ind_lb[k], j]) / l_diag[k, j]
+    else
+        i = k - nlb
+        values[ub_off + i, j] = (values[ub_off + i, j] - u_lower[i, j] * values[ind_ub[i], j]) / u_diag[i, j]
+    end
 end
 
 function MadIPM._finish_aug_solve_batch!(values::CuMatrix, ind_lb, lb_off, l_lower, l_diag,
                                                             ind_ub, ub_off, u_lower, u_diag)
-    bs = size(values, 2); backend = CUDABackend()
-    nlb = length(ind_lb)
-    nlb > 0 && _finish_aug_solve_lb_kernel!(backend)(values, ind_lb, lb_off, l_lower, l_diag; ndrange=(nlb, bs))
-    nub = length(ind_ub)
-    nub > 0 && _finish_aug_solve_ub_kernel!(backend)(values, ind_ub, ub_off, u_lower, u_diag; ndrange=(nub, bs))
+    nb = length(ind_lb) + length(ind_ub)
+    nb > 0 && _finish_aug_solve_kernel!(CUDABackend())(values, ind_lb, lb_off, l_lower, l_diag,
+                                                        ind_ub, ub_off, u_lower, u_diag; ndrange = (nb, size(values, 2)))
     return
 end
 
