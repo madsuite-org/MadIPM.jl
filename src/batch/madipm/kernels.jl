@@ -93,25 +93,24 @@ function get_correction!(batch_solver::AbstractBatchMPCSolver, correction_lb, co
     return
 end
 
-# Changes only the columns of the active instances.
+# Changes only the columns of the active instances. The bound terms of the
+# primal diagonal, -l_lower / l_diag and -u_lower / u_diag, are gathered per
+# variable from the iterate, as l_lower and l_diag are written in the same group.
 function set_aug_diagonal_reg!(kkt, solver::AbstractBatchMPCSolver)
     mask = solver.workspace.active_mask
+    lb, ub = kkt.lb_pos, kkt.ub_pos
+    x, xl, xu, zl, zu = solver.x, solver.xl, solver.xu, solver.zl, solver.zu
     _du, _pr = du_diag(kkt), pr_diag(kkt)
     @broadcast_group mask begin
         kkt.reg .= solver.del_w
         _du .= solver.del_c
-        kkt.l_diag .= lower(solver.xl) .- lower(solver.x)
-        kkt.u_diag .= upper(solver.x) .- upper(solver.xu)
-        kkt.l_lower .= lower(solver.zl)
-        kkt.u_lower .= upper(solver.zu)
-        _pr .= kkt.reg
+        kkt.l_diag .= lower(xl) .- lower(x)
+        kkt.u_diag .= upper(x) .- upper(xu)
+        kkt.l_lower .= lower(zl)
+        kkt.u_lower .= upper(zu)
+        _pr .= solver.del_w .+ _gather(lower(zl), lb) ./ (_gather(lower(x), lb, 1) .- _gather(lower(xl), lb)) .+
+               _gather(upper(zu), ub) ./ (_gather(upper(xu), ub, 1) .- _gather(upper(x), ub))
     end
-    # these read entries of _pr written by other rows, and a variable with both
-    # bounds is in both, so each is a broadcast of its own
-    pr_diag_lb = @inbounds(view(kkt.nzVals, _get_ind_lb(solver), :))
-    pr_diag_ub = @inbounds(view(kkt.nzVals, _get_ind_ub(solver), :))
-    @broadcast_group mask pr_diag_lb .-= kkt.l_lower ./ kkt.l_diag
-    @broadcast_group mask pr_diag_ub .-= kkt.u_lower ./ kkt.u_diag
     return
 end
 

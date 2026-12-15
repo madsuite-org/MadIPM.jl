@@ -146,8 +146,6 @@ mutable struct UniformBatchMPCSolver{
     bcb::BCB
 end
 
-_get_ind_lb(bs::AbstractBatchMPCSolver) = bs.bcb.ind_lb
-_get_ind_ub(bs::AbstractBatchMPCSolver) = bs.bcb.ind_ub
 active_batch_size(bs::AbstractBatchMPCSolver) =
     local_batch_size(active_view(bs.batch_views))
 
