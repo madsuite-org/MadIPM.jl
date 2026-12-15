@@ -328,7 +328,7 @@ function update_termination_criteria!(batch_solver::AbstractBatchMPCSolver{T}) w
     tests = _TerminationTests{T}(batch_solver.opt)
     @columnwise ws.inf_pr, ws.inf_du, ws.inf_compl, ws.best_complementarity, ws.dual_obj,
         ws.primal_cert_res, ws.primal_cert_margin, ws.dual_cert_res, ws.dual_cert_bound, ws.dual_cert_margin,
-        ws._term_gpu = _termination_measures(rc, rv, rl, ru, ws.norm_b, ws.norm_c, ws.best_complementarity,
+        ws._term_gpu, ws._ls_error = _termination_measures(rc, rv, rl, ru, ws.norm_b, ws.norm_c, ws.best_complementarity,
                                              islp, tests, ws.obj_val, ws._ls_error)
     minimum!(ws._any_nonregular_gpu, ws._term_gpu)
     return
@@ -360,7 +360,8 @@ _termination_measures(rc, rv, rl, ru, norm_b::T, norm_c::T, best::T, islp::Bool,
 
     m = (; inf_pr, inf_du, inf_compl, best_complementarity = min(best, inf_compl), dual_obj,
          primal_cert_res, primal_cert_margin, dual_cert_res, dual_cert_bound, dual_cert_margin)
-    return (; m..., _term_gpu = _termination_status(tests, m, obj_val, ls_error))
+    # the error flags of the iteration are consumed by its termination test
+    return (; m..., _term_gpu = _termination_status(tests, m, obj_val, ls_error), _ls_error = zero(ls_error))
 end
 
 function update_termination_status!(batch_solver::AbstractBatchMPCSolver)
@@ -474,13 +475,12 @@ function prediction_step!(solver::AbstractBatchMPCSolver)
     affine_direction!(solver)
 
     get_fraction_to_boundary_step!(solver, one(eltype(ws.alpha_p)))
-    get_affine_complementarity_measure!(solver, ws.alpha_p, ws.alpha_d)
+    update_barrier!(solver.opt.barrier_update, solver)
     get_correction!(
         solver,
         MadNLP.full(solver.correction_lb),
         MadNLP.full(solver.correction_ub),
     )
-    update_barrier!(solver.opt.barrier_update, solver, ws.mu_affine)
     return
 end
 
@@ -581,7 +581,6 @@ function evaluate_model!(batch_solver::AbstractBatchMPCSolver)
 end
 
 function mpc_step!(batch_solver::AbstractBatchMPCSolver)
-    fill!(batch_solver.workspace._ls_error, zero(Int32))
     factorize_system!(batch_solver)
     prediction_step!(batch_solver)
     mehrotra_correction_direction!(batch_solver)

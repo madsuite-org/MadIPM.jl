@@ -716,7 +716,7 @@ include("fakels.jl")
         bat = _build_bat(_qp_free())
         MadIPM.get_fraction_to_boundary_step!(bat, 1.0)  # also computes mu_curr
         @test bat.workspace.mu_curr[1] == 0.0
-        MadIPM.update_barrier!(MadIPM.Mehrotra(), bat, bat.workspace.mu_affine)
+        MadIPM.update_barrier!(MadIPM.Mehrotra(), bat)
         @test bat.workspace.mu_batch[1] == bat.opt.mu_min
     end
 

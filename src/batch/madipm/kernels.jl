@@ -114,21 +114,11 @@ function set_aug_diagonal_reg!(kkt, solver::AbstractBatchMPCSolver)
     return
 end
 
-function get_affine_complementarity_measure!(
-    solver::AbstractBatchMPCSolver,
-    alpha_p,
-    alpha_d,
-)
-    ws = solver.workspace
-    nlb, nub = solver.d.nlb, solver.d.nub
-    T = eltype(ws.mu_affine)
-
-    if nlb + nub == 0
-        fill!(ws.mu_affine, zero(T))
-        return ws.mu_affine
-    end
-
+# The complementarity after steps alpha_p and alpha_d along d, summed over the
+# lower and over the upper bounds.
+function _affine_complementarity(solver::AbstractBatchMPCSolver, alpha_p, alpha_d)
     x, xl, xu, zl, zu, d = solver.x, solver.xl, solver.xu, solver.zl, solver.zu, solver.d
+    nlb, nub = d.nlb, d.nub
     ap_l, ad_l, ap_u, ad_u = _RepeatRows(alpha_p, nlb), _RepeatRows(alpha_d, nlb), _RepeatRows(alpha_p, nub), _RepeatRows(alpha_d, nub)
     rl = @rowreduce for (xi, xli, zi, dx, dz, ap, ad) in (lower(x), lower(xl), lower(zl), xp_lr(d), MadNLP.dual_lb(d), ap_l, ad_l)
         (+((xi + ap * dx - xli) * (zi + ad * dz)),)
@@ -136,27 +126,44 @@ function get_affine_complementarity_measure!(
     ru = @rowreduce for (xui, xi, zi, dx, dz, ap, ad) in (upper(xu), upper(x), upper(zu), xp_ur(d), MadNLP.dual_ub(d), ap_u, ad_u)
         (+((xui - (xi + ap * dx)) * (zi + ad * dz)),)
     end
-    @columnwise ws.mu_affine = _affine_measure(rl, ru, nlb + nub)
+    return rl, ru
+end
+
+function get_affine_complementarity_measure!(solver::AbstractBatchMPCSolver, alpha_p, alpha_d)
+    ws = solver.workspace
+    nbounds = solver.d.nlb + solver.d.nub
+    if nbounds == 0
+        fill!(ws.mu_affine, zero(eltype(ws.mu_affine)))
+    else
+        @columnwise ws.mu_affine = _affine_measure(_affine_complementarity(solver, alpha_p, alpha_d)..., nbounds)
+    end
     return ws.mu_affine
 end
 
-function update_barrier!(::Mehrotra, solver::AbstractBatchMPCSolver, mu_affine)
+_affine_measure((sl,), (su,), nbounds) = (; mu_affine = (sl + su) / nbounds)
+
+# The affine complementarity measure of the affine step (ws.alpha_p, ws.alpha_d)
+# and, from it, the barrier parameter mu_batch.
+function update_barrier!(::Mehrotra, solver::AbstractBatchMPCSolver)
     ws = solver.workspace
     T = eltype(ws.mu_curr)
-
-    has_inequalities = (solver.d.nlb + solver.d.nub) > 0
-    # ws.mu_curr: computed with the affine step (get_fraction_to_boundary_step!)
-
-    if has_inequalities
-        # centering parameter sigma = clamp((mu_affine / mu_curr)^3, 1e-6, 10)
-        @. ws.mu_batch = max(
-            solver.opt.mu_min,
-            clamp((ws.mu_affine / ws.mu_curr)^3, T(1e-6), T(10.0)) * ws.mu_curr,
-        )
+    mu_min = T(solver.opt.mu_min)
+    nbounds = solver.d.nlb + solver.d.nub
+    if nbounds == 0
+        fill!(ws.mu_affine, zero(T))
+        ws.mu_batch .= max.(mu_min, ws.mu_curr)
     else
-        @. ws.mu_batch = max(solver.opt.mu_min, ws.mu_curr)
+        rl, ru = _affine_complementarity(solver, ws.alpha_p, ws.alpha_d)
+        @columnwise ws.mu_affine, ws.mu_batch = _mehrotra_barrier(rl, ru, nbounds, ws.mu_curr, mu_min)
     end
     return
+end
+
+# mu_curr: the complementarity measure at the current point
+_mehrotra_barrier((sl,), (su,), nbounds, mu_curr::T, mu_min::T) where {T} = begin
+    mu_affine = (sl + su) / nbounds
+    sigma = clamp((mu_affine / mu_curr)^3, T(1e-6), T(10.0))  # centering parameter
+    return (; mu_affine, mu_batch = max(mu_min, sigma * mu_curr))
 end
 
 # The largest steps in (0, 1] that keep the bounds' slacks and multipliers
@@ -192,7 +199,6 @@ _step_measures(rl, ru, step, mu::T, active::T, nbounds::Int) where {T} = begin
     )
 end
 
-_affine_measure((sl,), (su,), nbounds) = (; mu_affine = (sl + su) / nbounds)
 
 # The fraction to the boundary of an instance, from its barrier parameter.
 struct _StepSize{R}
