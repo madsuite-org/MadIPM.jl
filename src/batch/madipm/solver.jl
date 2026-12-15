@@ -408,25 +408,22 @@ function solve_system!(
     mul!(w, batch_solver.kkt, d, -one(T), one(T))
 
     ws = batch_solver.workspace
-    _fw, _fp = MadNLP.full(w), MadNLP.full(p)
-    @broadcast_group begin
-        _fw .*= ws.active_mask
-        _fp .*= ws.active_mask
-    end
-
     # per instance: |residual| / max(1, |rhs|), both max norms
-    norms = @rowreduce for (wi, pi) in (_fw, _fp)
+    norms = @rowreduce for (wi, pi) in (MadNLP.full(w), MadNLP.full(p))
         (max(abs(wi)), max(abs(pi)))
     end
     opt = batch_solver.opt
-    @columnwise ws._ls_error = _linear_solve_check(norms, ws._ls_error, opt.check_residual, T(opt.tol_linear_solve))
+    @columnwise ws._ls_error =
+        _linear_solve_check(norms, ws._ls_error, ws.active_mask, opt.check_residual, T(opt.tol_linear_solve))
     return d
 end
 
-# Marks a failed solve from the max norms of the residual and of the right-hand side.
-_linear_solve_check((norm_w, norm_p), err, check_res, tol) = begin
+# Marks a failed solve of an active instance from the max norms of the residual
+# and of the right-hand side.
+_linear_solve_check((norm_w, norm_p), err, active, check_res, tol) = begin
     ratio = norm_w / max(one(norm_w), norm_p)
-    return (; _ls_error = err | (isnan(ratio) | (check_res & (ratio > tol))))
+    failed = isnan(ratio) | (check_res & (ratio > tol))
+    return (; _ls_error = err | (isone(active) & failed))
 end
 
 function increment_k!(batch_solver::AbstractBatchMPCSolver)
