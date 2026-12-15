@@ -362,3 +362,33 @@ function _bound_positions(ind::AbstractVector, n::Int)
     view(pos, ind) .= Int32(1):Int32(length(ind))
     return pos
 end
+
+# The sum of rows `rows[ptr[i]:ptr[i+1]-1]` of `src` as row `i`: the entries of a
+# sparse matrix in one format summed into another, one thread per target entry
+# and in a fixed order, with no atomics.
+struct _SegmentSum{T,M<:AbstractMatrix{T},P<:AbstractVector} <: AbstractMatrix{T}
+    src::M
+    ptr::P
+    rows::P
+end
+Base.size(s::_SegmentSum) = (length(s.ptr) - 1, size(s.src, 2))
+Base.@propagate_inbounds Base.getindex(s::_SegmentSum{T}, i::Int, j::Int) where {T} = begin
+    acc = zero(T)
+    for p in s.ptr[i]:(s.ptr[i+1]-1)
+        acc += s.src[s.rows[p], j]
+    end
+    return acc
+end
+Base.BroadcastStyle(::Type{<:_SegmentSum{T,M}}) where {T,M} = Base.BroadcastStyle(M)
+Adapt.@adapt_structure _SegmentSum
+
+# The segments for `_SegmentSum` that sum each entry `k` into entry `map[k]` of `n`.
+function _segments(map::AbstractVector, n::Integer)
+    target = Vector{Int}(map)
+    ptr = zeros(Int32, n + 1)
+    ptr[1] = 1
+    foreach(t -> ptr[t+1] += 1, target)
+    cumsum!(ptr, ptr)
+    rows = Int32.(sortperm(target))
+    return copyto!(similar(map, Int32, n + 1), ptr), copyto!(similar(map, Int32, length(rows)), rows)
+end

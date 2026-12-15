@@ -8,7 +8,8 @@ struct SparseUniformBatchKKTSystem{T,LS,MT,VI,VI32,OPT,BVS} <: AbstractBatchKKTS
     batch_size::Int
     batch_views::BVS
     aug_com_nzvals::MT      # (nnz_csc × batch_size) CSC nonzero values
-    batch_csc_map::VI       # flattened COO→CSC map for all instances
+    csc_ptr::VI32           # COO entries summed into each CSC entry: csc_rows[csc_ptr[k]:csc_ptr[k+1]-1]
+    csc_rows::VI32
     n_tot::Int              # n + n_slack (total primal variables)
     m::Int                  # number of constraints
     nnzh::Int               # number of Hessian nonzeros
@@ -93,9 +94,7 @@ function MadNLP.create_kkt_system(
     aug_com_nzvals = similar(nzVals, nnz_csc, batch_size)
     fill!(aug_com_nzvals, zero(T))
 
-    csc_offsets = similar(aug_csc_map, 1, batch_size)
-    csc_offsets .= (0:(batch_size-1))' .* nnz_csc
-    batch_csc_map = vec(aug_csc_map .+ csc_offsets)
+    csc_ptr, csc_rows = _segments(aug_csc_map, nnz_csc)
 
     batch_ls = uniformbatch_linear_solver(
         aug_com,
@@ -132,7 +131,8 @@ function MadNLP.create_kkt_system(
         batch_size,
         batch_views,
         aug_com_nzvals,
-        batch_csc_map,
+        csc_ptr,
+        csc_rows,
         n_tot,
         m,
         n_hess,
@@ -234,7 +234,7 @@ function MadNLP.solve_kkt!(
 end
 
 function MadNLP.build_kkt!(bkkt::SparseUniformBatchKKTSystem)
-    MadNLP._transfer!(vec(bkkt.aug_com_nzvals), vec(bkkt.nzVals), bkkt.batch_csc_map)
+    bkkt.aug_com_nzvals .= _SegmentSum(bkkt.nzVals, bkkt.csc_ptr, bkkt.csc_rows)
     return
 end
 
