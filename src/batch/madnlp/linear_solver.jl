@@ -6,11 +6,42 @@ struct LoopedBatchLinearSolver{T,VT,LS<:MadNLP.AbstractLinearSolver{T}} <:
     batch_size::Int
 end
 
-@kwdef mutable struct LoopedBatchLinearSolverOptions <: MadNLP.AbstractOptions
+@kwdef mutable struct LoopedBatchLinearSolverOptions{OT<:MadNLP.AbstractOptions} <: MadNLP.AbstractOptions
     looped_linear_solver::Type = MadNLP.MumpsSolver
+    # options of the solver of each instance, e.g. `mumps_pivtol`
+    looped_linear_solver_options::OT = MadNLP.default_options(looped_linear_solver)
 end
 
 MadNLP.default_options(::Type{LoopedBatchLinearSolver}) = LoopedBatchLinearSolverOptions()
+
+"""
+    batch_linear_solver_options(linear_solver::Type, options)
+
+Return the options of the batch linear solver `linear_solver` built from `options`, and the
+options it does not use. Defaults to `default_options(linear_solver)` updated with
+`MadNLP.set_options!`; a batch solver whose options are not filled in place (e.g.
+`LoopedBatchLinearSolver`, whose options type depends on the solver of its instances) adds a
+method.
+"""
+function batch_linear_solver_options(linear_solver::Type, options)
+    opt = MadNLP.default_options(linear_solver)
+    return opt, MadNLP.set_options!(opt, options)
+end
+
+# The options of the instances' solver (e.g. `mumps_pivtol`) go to each of them, as they would
+# to the solver of `MPCSolver`. Their type depends on `looped_linear_solver`, so they are built
+# (unless given) once it is set, and the options struct is built from both.
+function batch_linear_solver_options(::Type{LoopedBatchLinearSolver}, options)
+    remaining = Dict{Symbol,Any}(options)
+    opt_instance = pop!(remaining, :looped_linear_solver_options, nothing)
+    opt = MadNLP.default_options(LoopedBatchLinearSolver)
+    remaining = MadNLP.set_options!(opt, remaining)
+    if isnothing(opt_instance)
+        opt_instance = MadNLP.default_options(opt.looped_linear_solver)
+    end
+    remaining = MadNLP.set_options!(opt_instance, remaining)
+    return LoopedBatchLinearSolverOptions(opt.looped_linear_solver, opt_instance), remaining
+end
 
 function LoopedBatchLinearSolver(
     aug_com,
@@ -19,7 +50,7 @@ function LoopedBatchLinearSolver(
     opt::LoopedBatchLinearSolverOptions = LoopedBatchLinearSolverOptions(),
 ) where {T}
     linear_solver = opt.looped_linear_solver
-    per_instance_opt = MadNLP.default_options(linear_solver)
+    per_instance_opt = opt.looped_linear_solver_options
     batch_size = size(nzvals_mat, 2)
     nnz_csc = size(nzvals_mat, 1)
     VT = typeof(similar(nzvals_mat, T, 0))
