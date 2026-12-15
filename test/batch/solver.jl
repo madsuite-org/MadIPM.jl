@@ -445,8 +445,7 @@ include("fakels.jl")
         @test relres(col1(MadNLP.full(w_b)), col1(MadNLP.full(bat.p))) < 1e-12
 
         seq_mu = MadIPM.get_complementarity_measure(seq)
-        fill!(bat.workspace.tau, 1.0)
-        MadIPM.get_fraction_to_boundary_step!(bat)  # also computes mu_curr
+        MadIPM.get_fraction_to_boundary_step!(bat, 1.0)  # also computes mu_curr
         @test abs(seq_mu - bat.workspace.mu_curr[1]) < 1e-12
     end
 
@@ -537,67 +536,25 @@ include("fakels.jl")
         @test bat.workspace.status[1] == MadNLP.MAXIMUM_WALLTIME_EXCEEDED
     end
 
-    @testset "compute_term_gpu!" begin
-        bat = _build_bat_n(_qp(), 2)
-        ws = bat.workspace
-        tol = bat.opt.tol
-        ds = bat.opt.divergence_scale
-        dt = bat.opt.divergence_tol
-
-        function _set!(;
-            pr = 1.0,
-            du = 1.0,
-            ic = 1.0,
-            best = 1e10,
-            obj = 1.0,
-            dobj = 1.0,
-            ls = Int32(0),
+    @testset "termination status" begin
+        opt = _build_bat_n(_qp(), 2).opt
+        tests = MadIPM._TerminationTests{Float64}(opt)
+        tol, ds, dt = opt.tol, opt.divergence_scale, opt.divergence_tol
+        big = typemax(Float64)
+        # measures with no certificate, so only the other tests can fire
+        _m(; pr = 1.0, du = 1.0, ic = 1.0, best = 1e10, dobj = 1.0) = (;
+            inf_pr = pr, inf_du = du, inf_compl = ic, best_complementarity = best, dual_obj = dobj,
+            primal_cert_res = big, primal_cert_margin = -big, dual_cert_res = big,
+            dual_cert_bound = big, dual_cert_margin = -big,
         )
-            ws.inf_pr .= pr
-            ws.inf_du .= du
-            ws.inf_compl .= ic
-            ws.best_complementarity .= best
-            ws.obj_val .= obj
-            ws.dual_obj .= dobj
-            fill!(ws._ls_error, ls)
-            # clear certificate state left over from earlier solves so the
-            # certificate branches of compute_term_gpu! cannot fire
-            fill!(ws.primal_cert_res, typemax(eltype(ws.inf_pr)))
-            fill!(ws.primal_cert_margin, -typemax(eltype(ws.inf_pr)))
-            fill!(ws.dual_cert_res, typemax(eltype(ws.inf_pr)))
-            fill!(ws.dual_cert_bound, typemax(eltype(ws.inf_pr)))
-            fill!(ws.dual_cert_margin, -typemax(eltype(ws.inf_pr)))
-        end
-        _s(j) = MadNLP.Status(ws._term_gpu[1, j])
+        _s(m; obj = 1.0, ls = Int32(0)) = MadNLP.Status(MadIPM._termination_status(tests, m, obj, ls))
 
-        _set!(pr = tol/10, du = tol/10, ic = tol/10)
-        MadIPM.compute_term_gpu!(ws, bat.opt)
-        @test _s(1) == MadNLP.SOLVE_SUCCEEDED
-
-        _set!(ls = Int32(1))
-        MadIPM.compute_term_gpu!(ws, bat.opt)
-        @test _s(1) == MadNLP.INTERNAL_ERROR
-
-        _set!(ic = 1e10, best = 1e-8, dobj = 1e12, obj = 1.0)
-        MadIPM.compute_term_gpu!(ws, bat.opt)
-        @test _s(1) == MadNLP.INFEASIBLE_PROBLEM_DETECTED
-
-        _set!(dobj = 1.0, obj = -(dt*ds*2))
-        MadIPM.compute_term_gpu!(ws, bat.opt)
-        @test _s(1) == MadNLP.DIVERGING_ITERATES
-
-        _set!(pr = tol/10, du = tol/10, ic = tol/10, ls = Int32(1))
-        MadIPM.compute_term_gpu!(ws, bat.opt)
-        @test _s(1) == MadNLP.INTERNAL_ERROR
-
-        _set!()
-        ws.inf_pr[1, 1] = tol/10
-        ws.inf_du[1, 1] = tol/10
-        ws.inf_compl[1, 1] = tol/10
-        ws.obj_val[1, 2] = -(dt*ds*2)
-        MadIPM.compute_term_gpu!(ws, bat.opt)
-        @test _s(1) == MadNLP.SOLVE_SUCCEEDED
-        @test _s(2) == MadNLP.DIVERGING_ITERATES
+        @test _s(_m(pr = tol/10, du = tol/10, ic = tol/10)) == MadNLP.SOLVE_SUCCEEDED
+        @test _s(_m(); ls = Int32(1)) == MadNLP.INTERNAL_ERROR
+        @test _s(_m(ic = 1e10, best = 1e-8, dobj = 1e12)) == MadNLP.INFEASIBLE_PROBLEM_DETECTED
+        @test _s(_m(); obj = -(dt*ds*2)) == MadNLP.DIVERGING_ITERATES
+        @test _s(_m(pr = tol/10, du = tol/10, ic = tol/10); ls = Int32(1)) == MadNLP.INTERNAL_ERROR
+        @test _s(_m()) == MadNLP.REGULAR
     end
 
     @testset "structure mismatch" begin
@@ -757,8 +714,7 @@ include("fakels.jl")
 
     @testset "free vars: mu = mu_min" begin
         bat = _build_bat(_qp_free())
-        fill!(bat.workspace.tau, 1.0)
-        MadIPM.get_fraction_to_boundary_step!(bat)  # also computes mu_curr
+        MadIPM.get_fraction_to_boundary_step!(bat, 1.0)  # also computes mu_curr
         @test bat.workspace.mu_curr[1] == 0.0
         MadIPM.update_barrier!(MadIPM.Mehrotra(), bat, bat.workspace.mu_affine)
         @test bat.workspace.mu_batch[1] == bat.opt.mu_min

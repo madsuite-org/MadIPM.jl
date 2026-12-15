@@ -161,11 +161,12 @@ function update_barrier!(::Mehrotra, solver::AbstractBatchMPCSolver, mu_affine)
 end
 
 # The largest steps in (0, 1] that keep the bounds' slacks and multipliers
-# positive, scaled by tau, and the current complementarity measure mu_curr, in
-# one pass over the lower and one over the upper bounds. A step to the boundary
-# is reduced as its inverse, the largest relative decrease -ds / s, so every
-# reduction starts from zero.
-function get_fraction_to_boundary_step!(batch_solver::AbstractBatchMPCSolver)
+# positive, scaled by the fraction to the boundary `tau` (a number, or a step
+# rule), and the current complementarity measure mu_curr, in one pass over the
+# lower and one over the upper bounds. Inactive instances take no step. A step
+# to the boundary is reduced as its inverse, the largest relative decrease
+# -ds / s, so every reduction starts from zero.
+function get_fraction_to_boundary_step!(batch_solver::AbstractBatchMPCSolver, tau)
     ws = batch_solver.workspace
     x, xl, xu = batch_solver.x, batch_solver.xl, batch_solver.xu
     zl, zu, d = batch_solver.zl, batch_solver.zu, batch_solver.d
@@ -176,37 +177,34 @@ function get_fraction_to_boundary_step!(batch_solver::AbstractBatchMPCSolver)
     ru = @rowreduce for (xui, xi, zi, dx, dz) in (upper(xu), upper(x), upper(zu), xp_ur(d), MadNLP.dual_ub(d))
         (max(dx > zero(dx) ? dx / (xui - xi) : zero(dx)), max((dz < zero(dz) && zi + dz < zero(dz)) ? -dz / zi : zero(dz)), +((xui - xi) * zi))
     end
-    @columnwise ws.alpha_p, ws.alpha_d, ws.mu_curr = _step_measures(rl, ru, ws.tau, d.nlb + d.nub)
+    @columnwise ws.alpha_p, ws.alpha_d, ws.mu_curr =
+        _step_measures(rl, ru, _StepSize(tau), ws.mu_batch, ws.active_mask, d.nlb + d.nub)
     return
 end
 
-_step_measures(rl, ru, tau::T, nbounds::Int) where {T} = begin
+_step_measures(rl, ru, step, mu::T, active::T, nbounds::Int) where {T} = begin
     xdec_l, zdec_l, compl_l = rl
     xdec_u, zdec_u, compl_u = ru
+    tau = step(mu)
     return (;
-        alpha_p = min(one(T), tau / max(xdec_l, xdec_u)),
-        alpha_d = min(one(T), tau / max(zdec_l, zdec_u)),
+        alpha_p = active * min(one(T), tau / max(xdec_l, xdec_u)),
+        alpha_d = active * min(one(T), tau / max(zdec_l, zdec_u)),
         mu_curr = nbounds > 0 ? (compl_l + compl_u) / nbounds : zero(T),
     )
 end
 
 _affine_measure((sl,), (su,), nbounds) = (; mu_affine = (sl + su) / nbounds)
 
-function set_tau!(rule::ConservativeStep, batch_solver::AbstractBatchMPCSolver)
-    fill!(batch_solver.workspace.tau, rule.tau)
+# The fraction to the boundary of an instance, from its barrier parameter.
+struct _StepSize{R}
+    rule::R
 end
-function set_tau!(rule::AdaptiveStep, batch_solver::AbstractBatchMPCSolver)
-    ws = batch_solver.workspace
-    ws.tau .= max.(1 .- ws.mu_batch, rule.tau_min)
-end
-function update_step!(
-    rule::Union{ConservativeStep,AdaptiveStep},
-    batch_solver::AbstractBatchMPCSolver,
-)
-    set_tau!(rule, batch_solver)
-    get_fraction_to_boundary_step!(batch_solver)
-    return
-end
+(s::_StepSize{<:Real})(mu) = s.rule
+(s::_StepSize{<:ConservativeStep})(mu) = s.rule.tau
+(s::_StepSize{<:AdaptiveStep})(mu) = max(1 - mu, s.rule.tau_min)
+
+update_step!(rule::Union{ConservativeStep,AdaptiveStep}, batch_solver::AbstractBatchMPCSolver) =
+    get_fraction_to_boundary_step!(batch_solver, rule)
 
 function _mehrotra_step!(
     alpha_p,
@@ -362,8 +360,7 @@ function update_step!(rule::MehrotraAdaptiveStep, batch_solver::AbstractBatchMPC
     gamma_f = T(rule.gamma_f)
     gamma_a = one(T) / (one(T) - gamma_f)
 
-    fill!(ws.tau, one(T))
-    get_fraction_to_boundary_step!(batch_solver)
+    get_fraction_to_boundary_step!(batch_solver, one(T))
 
     get_affine_complementarity_measure!(batch_solver, ws.alpha_p, ws.alpha_d)
     mu_full = ws.mu_curr
@@ -396,6 +393,7 @@ function update_step!(rule::MehrotraAdaptiveStep, batch_solver::AbstractBatchMPC
         dlb_off,
         dub_off,
     )
+    zero_inactive_step!(batch_solver)
     return
 end
 

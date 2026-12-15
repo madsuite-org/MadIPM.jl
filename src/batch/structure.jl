@@ -11,7 +11,6 @@ struct UniformBatchWorkspace{
     alpha_zu::MT
     alpha_p::MT
     alpha_d::MT
-    tau::MT
 
     mu_batch::MT
     mu_curr::MT
@@ -69,7 +68,6 @@ function UniformBatchWorkspace(
         MT(undef, 1, batch_size),  # alpha_zl, alpha_zu
         MT(undef, 1, batch_size),
         MT(undef, 1, batch_size),  # alpha_p, alpha_d
-        MT(undef, 1, batch_size),  # tau
         MT(undef, 1, batch_size),
         MT(undef, 1, batch_size),  # mu_batch, mu_curr
         MT(undef, 1, batch_size),
