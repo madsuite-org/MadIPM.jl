@@ -164,72 +164,32 @@ function MadNLP.solve_linear_system!(
     return rhs
 end
 
-function _finish_aug_solve_batch!(
-    values::AbstractMatrix,
-    ind_lb,
-    lb_off,
-    l_lower,
-    l_diag,
-    ind_ub,
-    ub_off,
-    u_lower,
-    u_diag,
-)
-    nlb = length(ind_lb);
-    nub = length(ind_ub);
-    bs = size(values, 2)
-    @inbounds for j = 1:bs, i = 1:nlb
-        values[lb_off+i, j] =
-            (-values[lb_off+i, j] + l_lower[i, j] * values[ind_lb[i], j]) / l_diag[i, j]
-    end
-    @inbounds for j = 1:bs, i = 1:nub
-        values[ub_off+i, j] =
-            (values[ub_off+i, j] - u_lower[i, j] * values[ind_ub[i], j]) / u_diag[i, j]
-    end
-end
-
-function MadNLP.reduce_rhs!(bkkt::SparseUniformBatchKKTSystem, d::BatchUnreducedKKTVector)
-    lb, ub = bkkt.lb_pos, bkkt.ub_pos
-    MadNLP.primal(d) .-= _gather(MadNLP.dual_lb(d), lb) ./ _gather(bkkt.l_diag, lb, 1) .+
-                         _gather(MadNLP.dual_ub(d), ub) ./ _gather(bkkt.u_diag, ub, 1)
-    return
-end
-
-function MadNLP.finish_aug_solve!(
-    bkkt::SparseUniformBatchKKTSystem,
-    batch_solver::AbstractBatchMPCSolver,
-)
-    d = batch_solver.d
-    lb_off = d.n + d.m
-    _finish_aug_solve_batch!(
-        d.values,
-        d.ind_lb,
-        lb_off,
-        bkkt.l_lower,
-        bkkt.l_diag,
-        d.ind_ub,
-        lb_off + d.nlb,
-        bkkt.u_lower,
-        bkkt.u_diag,
-    )
-    return
-end
-
+# Solves the unreduced system for `d` through the augmented one: the bound rows
+# are eliminated into the right-hand side of the solver, and recovered from the
+# primal part of its solution.
 function MadNLP.solve_kkt!(
     bkkt::SparseUniformBatchKKTSystem,
     batch_solver::AbstractBatchMPCSolver,
 )
     d = batch_solver.d
-
-    MadNLP.reduce_rhs!(bkkt, d)
-
     rhs = bkkt.rhs_buffer
-    pd_view = MadNLP.primal_dual(d)
-    copyto!(rhs, pd_view)
-    MadNLP.solve_linear_system!(bkkt, rhs)
-    copyto!(pd_view, rhs)
+    n = d.n
+    _rp, _rd = view(rhs, 1:n, :), view(rhs, (n+1):size(rhs, 1), :)
+    lb, ub = bkkt.lb_pos, bkkt.ub_pos
+    @broadcast_group begin
+        _rp .= MadNLP.primal(d) .- (_gather(MadNLP.dual_lb(d), lb) ./ _gather(bkkt.l_diag, lb, 1) .+
+                                    _gather(MadNLP.dual_ub(d), ub) ./ _gather(bkkt.u_diag, ub, 1))
+        _rd .= MadNLP.dual(d)
+    end
 
-    MadNLP.finish_aug_solve!(bkkt, batch_solver)
+    MadNLP.solve_linear_system!(bkkt, rhs)
+
+    _pd, _lb, _ub = MadNLP.primal_dual(d), MadNLP.dual_lb(d), MadNLP.dual_ub(d)
+    @broadcast_group begin
+        _pd .= rhs
+        _lb .= (bkkt.l_lower .* _gather(rhs, d.ind_lb) .- _lb) ./ bkkt.l_diag
+        _ub .= (_ub .- bkkt.u_lower .* _gather(rhs, d.ind_ub)) ./ bkkt.u_diag
+    end
     return
 end
 

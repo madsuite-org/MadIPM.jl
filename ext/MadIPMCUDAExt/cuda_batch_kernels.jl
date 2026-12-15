@@ -173,25 +173,3 @@ function MadIPM._mehrotra_step!(
     return
 end
 
-# One thread per bound: the lower bounds, then the upper bounds. Each writes its
-# own row and reads only primal rows, so both run in one kernel.
-@kernel function _finish_aug_solve_kernel!(values, @Const(ind_lb), lb_off, @Const(l_lower), @Const(l_diag),
-                                           @Const(ind_ub), ub_off, @Const(u_lower), @Const(u_diag))
-    k, j = @index(Global, NTuple)
-    nlb = length(ind_lb)
-    @inbounds if k <= nlb
-        values[lb_off + k, j] = (-values[lb_off + k, j] + l_lower[k, j] * values[ind_lb[k], j]) / l_diag[k, j]
-    else
-        i = k - nlb
-        values[ub_off + i, j] = (values[ub_off + i, j] - u_lower[i, j] * values[ind_ub[i], j]) / u_diag[i, j]
-    end
-end
-
-function MadIPM._finish_aug_solve_batch!(values::CuMatrix, ind_lb, lb_off, l_lower, l_diag,
-                                                            ind_ub, ub_off, u_lower, u_diag)
-    nb = length(ind_lb) + length(ind_ub)
-    nb > 0 && _finish_aug_solve_kernel!(CUDABackend())(values, ind_lb, lb_off, l_lower, l_diag,
-                                                        ind_ub, ub_off, u_lower, u_diag; ndrange = (nb, size(values, 2)))
-    return
-end
-
