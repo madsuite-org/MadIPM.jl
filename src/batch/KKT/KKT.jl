@@ -1,5 +1,8 @@
 abstract type AbstractBatchKKTSystem{T} end
 
+# The diagonal and bound terms of the KKT product, `w += alpha * K x` without the
+# sparse part (and `beta * w` on the bound rows), in one group: each block of `w`
+# reads only `x`.
 function _kktmul!(
     w::BatchUnreducedKKTVector,
     x::BatchUnreducedKKTVector,
@@ -7,35 +10,14 @@ function _kktmul!(
     alpha,
     beta,
 )
-    return _kktmul!(
-        w, x,
-        kkt.reg, du_diag(kkt), kkt.l_lower, kkt.u_lower, kkt.l_diag, kkt.u_diag,
-        alpha, beta,
-    )
-end
-
-@inbounds function _kktmul!(
-    w::BatchUnreducedKKTVector,
-    x::BatchUnreducedKKTVector,
-    reg,
-    du_diag_val,
-    l_lower,
-    u_lower,
-    l_diag,
-    u_diag,
-    alpha,
-    beta,
-)
-    MadNLP.primal(w) .+= alpha .* reg .* MadNLP.primal(x)
-    MadNLP.dual(w) .+= alpha .* du_diag_val .* MadNLP.dual(x)
-    xp_lr(w) .-= alpha .* MadNLP.dual_lb(x)
-    xp_ur(w) .+= alpha .* MadNLP.dual_ub(x)
-    MadNLP.dual_lb(w) .=
-        beta .* MadNLP.dual_lb(w) .+
-        alpha .* (xp_lr(x) .* l_lower .- MadNLP.dual_lb(x) .* l_diag)
-    MadNLP.dual_ub(w) .=
-        beta .* MadNLP.dual_ub(w) .+
-        alpha .* (xp_ur(x) .* u_lower .+ MadNLP.dual_ub(x) .* u_diag)
+    lb, ub = kkt.lb_pos, kkt.ub_pos
+    _pw, _dw, _lw, _uw = MadNLP.primal(w), MadNLP.dual(w), MadNLP.dual_lb(w), MadNLP.dual_ub(w)
+    @broadcast_group begin
+        _pw .+= alpha .* (kkt.reg .* MadNLP.primal(x) .- _gather(MadNLP.dual_lb(x), lb) .+ _gather(MadNLP.dual_ub(x), ub))
+        _dw .+= alpha .* du_diag(kkt) .* MadNLP.dual(x)
+        _lw .= beta .* _lw .+ alpha .* (xp_lr(x) .* kkt.l_lower .- MadNLP.dual_lb(x) .* kkt.l_diag)
+        _uw .= beta .* _uw .+ alpha .* (xp_ur(x) .* kkt.u_lower .+ MadNLP.dual_ub(x) .* kkt.u_diag)
+    end
     return
 end
 

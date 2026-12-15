@@ -340,3 +340,25 @@ end
 Base.size(r::_RepeatRows) = (r.nrows, size(r.row, 2))
 Base.@propagate_inbounds Base.getindex(r::_RepeatRows, i::Int, j::Int) = r.row[1, j]
 Adapt.@adapt_structure _RepeatRows
+
+# Row `pos[i]` of `src` as row `i`, or `default` where `pos[i] == 0`: the values
+# at the bounds of each variable, for broadcasts over the variables. With one
+# thread per variable, a variable with both bounds is updated by one thread.
+struct _Gathered{T,M<:AbstractMatrix{T},P<:AbstractVector} <: AbstractMatrix{T}
+    src::M
+    pos::P
+    default::T
+end
+_gather(src::AbstractMatrix{T}, pos, default = zero(T)) where {T} = _Gathered(src, pos, T(default))
+Base.size(g::_Gathered) = (length(g.pos), size(g.src, 2))
+Base.@propagate_inbounds Base.getindex(g::_Gathered, i::Int, j::Int) =
+    (k = g.pos[i]; iszero(k) ? g.default : g.src[k, j])
+Base.BroadcastStyle(::Type{<:_Gathered{T,M}}) where {T,M} = Base.BroadcastStyle(M)
+Adapt.@adapt_structure _Gathered
+
+# The position of each of the `n` variables among the bounds `ind`, or 0.
+function _bound_positions(ind::AbstractVector, n::Int)
+    pos = fill!(similar(ind, Int32, n), zero(Int32))
+    view(pos, ind) .= Int32(1):Int32(length(ind))
+    return pos
+end

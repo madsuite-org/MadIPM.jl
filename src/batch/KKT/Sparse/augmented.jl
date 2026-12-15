@@ -18,6 +18,8 @@ struct SparseUniformBatchKKTSystem{T,LS,MT,VI,VI32,OPT,BVS} <: AbstractBatchKKTS
     u_diag::MT              # (nub × batch_size) upper bound diagonals
     l_lower::MT             # (nlb × batch_size) lower bound multipliers
     u_lower::MT             # (nub × batch_size) upper bound multipliers
+    lb_pos::VI32            # (n_tot) position of each variable's lower bound, or 0
+    ub_pos::VI32            # (n_tot) position of each variable's upper bound, or 0
     # Operators for batch SpMV (jtprod! and KKT mul!)
     hess_op::OPT
     jt_op::OPT
@@ -139,6 +141,8 @@ function MadNLP.create_kkt_system(
         u_diag,
         l_lower,
         u_lower,
+        _bound_positions(bcb.ind_lb, n_tot),
+        _bound_positions(bcb.ind_ub, n_tot),
         hess_op,
         jt_op,
         j_op,
@@ -158,26 +162,6 @@ function MadNLP.solve_linear_system!(
     active = active_view(bkkt.batch_views)
     solve_active!(bkkt.batch_solver, rhs, active)
     return rhs
-end
-
-function _reduce_rhs_batch!(
-    values::AbstractMatrix,
-    ind_lb,
-    lb_off,
-    l_diag,
-    ind_ub,
-    ub_off,
-    u_diag,
-)
-    nlb = length(ind_lb);
-    nub = length(ind_ub);
-    bs = size(values, 2)
-    @inbounds for j = 1:bs, i = 1:nlb
-        values[ind_lb[i], j] -= values[lb_off+i, j] / l_diag[i, j]
-    end
-    @inbounds for j = 1:bs, i = 1:nub
-        values[ind_ub[i], j] -= values[ub_off+i, j] / u_diag[i, j]
-    end
 end
 
 function _finish_aug_solve_batch!(
@@ -205,16 +189,9 @@ function _finish_aug_solve_batch!(
 end
 
 function MadNLP.reduce_rhs!(bkkt::SparseUniformBatchKKTSystem, d::BatchUnreducedKKTVector)
-    lb_off = d.n + d.m
-    _reduce_rhs_batch!(
-        d.values,
-        d.ind_lb,
-        lb_off,
-        bkkt.l_diag,
-        d.ind_ub,
-        lb_off + d.nlb,
-        bkkt.u_diag,
-    )
+    lb, ub = bkkt.lb_pos, bkkt.ub_pos
+    MadNLP.primal(d) .-= _gather(MadNLP.dual_lb(d), lb) ./ _gather(bkkt.l_diag, lb, 1) .+
+                         _gather(MadNLP.dual_ub(d), ub) ./ _gather(bkkt.u_diag, ub, 1)
     return
 end
 
