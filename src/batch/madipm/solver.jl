@@ -330,7 +330,6 @@ function update_termination_criteria!(batch_solver::AbstractBatchMPCSolver{T}) w
         ws.primal_cert_res, ws.primal_cert_margin, ws.dual_cert_res, ws.dual_cert_bound, ws.dual_cert_margin,
         ws._term_gpu, ws._ls_error = _termination_measures(rc, rv, rl, ru, ws.norm_b, ws.norm_c, ws.best_complementarity,
                                              islp, tests, ws.obj_val, ws._ls_error)
-    minimum!(ws._any_nonregular_gpu, ws._term_gpu)
     return
 end
 
@@ -364,36 +363,28 @@ _termination_measures(rc, rv, rl, ru, norm_b::T, norm_c::T, best::T, islp::Bool,
     return (; m..., _term_gpu = _termination_status(tests, m, obj_val, ls_error), _ls_error = zero(ls_error))
 end
 
+# Copies the termination codes of the iteration to the host and sets the status
+# of each running instance that stops. Returns whether any did.
 function update_termination_status!(batch_solver::AbstractBatchMPCSolver)
     ws = batch_solver.workspace
     opt = batch_solver.opt
     bcnt = batch_solver.batch_cnt
-    bs = batch_solver.batch_size
-    Int_REGULAR = Int64(Int(MadNLP.REGULAR))
-
     walltime_hit = time() - bcnt.start_time[] >= opt.max_wall_time
-    max_iter_hit =
-        walltime_hit ? false :
-        any(ws.status[i] == MadNLP.REGULAR && bcnt.k[i] >= opt.max_iter for i = 1:bs)
-
-    if !walltime_hit && !max_iter_hit
-        copyto!(ws._any_nonregular_cpu, ws._any_nonregular_gpu)
-        ws._any_nonregular_cpu[1] == Int_REGULAR && return false
-    end
 
     copyto!(ws._term_cpu, ws._term_gpu)
-    @inbounds for i = 1:bs
-        ws.status[i] != MadNLP.REGULAR && continue
+    changed = false
+    @inbounds for i = 1:batch_solver.batch_size
+        ws.status[i] == MadNLP.REGULAR || continue
         code = MadNLP.Status(ws._term_cpu[i])
-        if code != MadNLP.REGULAR
-            ws.status[i] = code
-        elseif bcnt.k[i] >= opt.max_iter
-            ws.status[i] = MadNLP.MAXIMUM_ITERATIONS_EXCEEDED
-        elseif walltime_hit
-            ws.status[i] = MadNLP.MAXIMUM_WALLTIME_EXCEEDED
+        status = code != MadNLP.REGULAR ? code :
+            bcnt.k[i] >= opt.max_iter ? MadNLP.MAXIMUM_ITERATIONS_EXCEEDED :
+            walltime_hit ? MadNLP.MAXIMUM_WALLTIME_EXCEEDED : MadNLP.REGULAR
+        if status != MadNLP.REGULAR
+            ws.status[i] = status
+            changed = true
         end
     end
-    return true
+    return changed
 end
 
 function solve_system!(
