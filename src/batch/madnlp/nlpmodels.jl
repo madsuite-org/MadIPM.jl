@@ -203,8 +203,7 @@ function MadNLP.eval_f_wrapper(solver::AbstractBatchMPCSolver, bx::AbstractMatri
 
     t = @elapsed begin
         MadNLP._eval_f_wrapper(bcb, bx, ws.bf)
-        ws.bf .*= vec(bcb.obj_sign)
-        vec(ws.obj_val) .= ws.bf
+        vec(ws.obj_val) .= ws.bf .* vec(bcb.obj_sign)
     end
     bcnt.eval_function_time[] += t
     bcnt.obj_cnt[] += 1
@@ -219,12 +218,13 @@ function MadNLP.eval_cons_wrapper!(solver::AbstractBatchMPCSolver, bx::AbstractM
     ns = length(ind_ineq)
 
     t = @elapsed begin
-        MadNLP._eval_cons_wrapper!(bcb, bx, MadNLP.full(solver.c))
+        c = MadNLP.full(solver.c)
+        NLPModels.cons!(bcb.nlp, bx, c)
+        c .= c .* bcb.con_scale .- MadNLP.full(solver.rhs)
         if ns > 0
-            c_ineq = @inbounds(view(MadNLP.full(solver.c), ind_ineq, :))
+            c_ineq = @inbounds(view(c, ind_ineq, :))
             c_ineq .-= MadNLP.slack(solver.x)
         end
-        MadNLP.full(solver.c) .-= MadNLP.full(solver.rhs)
     end
     bcnt.eval_function_time[] += t
     bcnt.con_cnt[] += 1

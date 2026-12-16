@@ -13,7 +13,7 @@ mutable struct CuBatchSparseOperator{T, Ti, MT <: CuMatrix{T}, VI} <: BatchSpars
   m::Int                         # output rows per instance
   nbatch::Int
   gather_idx::CuVector{Int32}    # CSR slot k reads nzvals[gather_idx[k], j]
-  colval_base::Vector{Int}       # per-instance CSR column indices (host, 1-based)
+  colval_base::CuVector{Ti}      # per-instance CSR column indices (1-based)
   rowPtr::CuVector{Ti}           # block-diagonal CSR row pointers (m * nbatch + 1)
   csr_nzval::CuMatrix{T}         # (nnz, nbatch) CSR-ordered values, contiguous per instance
   out_buf::CuVector{T}           # contiguous SpMV output (m * nbatch)
@@ -53,7 +53,7 @@ function CuBatchSparseOperator(nzvals::CuMatrix{T}, rows, cols,
   op = CuBatchSparseOperator{T, Ti, typeof(nzvals), typeof(rows)}(
     nzvals, rows, cols, m, nbatch,
     CuVector{Int32}(Int32.(nz_idx)),
-    val_idx,
+    CuVector{Ti}(val_idx),
     CuVector{Ti}(rowPtr),
     CuMatrix{T}(undef, nnz_csr, nbatch),
     out_buf,
@@ -91,18 +91,23 @@ function sync_batch_operator!(op::CuBatchSparseOperator)
   return op
 end
 
+# column indices of the block-diagonal matrix: instance j's copy of entry k,
+# shifted by the operand's row offset and j leading dimensions
+@kernel function _batch_colval_kernel!(colVal, @Const(base), nnz_csr, offset, ld)
+  k, j = @index(Global, NTuple)
+  @inbounds colVal[(j - 1) * nnz_csr + k] = base[k] + offset + (j - 1) * ld
+end
+
 function _spmv_layout!(op::CuBatchSparseOperator{T, Ti}, ld::Int, offset::Int) where {T, Ti}
   return get!(op.layouts, (ld, offset)) do
     nnz_csr = size(op.csr_nzval, 1)
     nb = op.nbatch
     ld * nb + 1 <= typemax(Ti) || throw(ArgumentError(
       "block-diagonal column extent $(ld * nb) overflows $(Ti); reduce the batch size"))
-    colVal = Vector{Ti}(undef, nnz_csr * nb)
-    @inbounds for j in 0:nb-1, k in 1:nnz_csr
-      colVal[j * nnz_csr + k] = Ti(op.colval_base[k] + offset + j * ld)
-    end
+    colVal = CuVector{Ti}(undef, nnz_csr * nb)    # built on the device: no host loop, no upload
+    _batch_colval_kernel!(CUDABackend())(colVal, op.colval_base, nnz_csr, Ti(offset), Ti(ld); ndrange = (nnz_csr, nb))
     A = CUSPARSE.CuSparseMatrixCSR{T, Ti}(
-      op.rowPtr, CuVector{Ti}(colVal), vec(op.csr_nzval),
+      op.rowPtr, colVal, vec(op.csr_nzval),
       (op.m * nb, ld * nb))
     descA = CUSPARSE.CuSparseMatrixDescriptor(A, 'O')
     descX = CUSPARSE.CuDenseVectorDescriptor(T, ld * nb)

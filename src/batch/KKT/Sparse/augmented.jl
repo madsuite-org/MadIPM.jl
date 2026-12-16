@@ -8,7 +8,8 @@ struct SparseUniformBatchKKTSystem{T,LS,MT,VI,VI32,OPT,BVS} <: AbstractBatchKKTS
     batch_size::Int
     batch_views::BVS
     aug_com_nzvals::MT      # (nnz_csc × batch_size) CSC nonzero values
-    batch_csc_map::VI       # flattened COO→CSC map for all instances
+    csc_ptr::VI32           # COO entries summed into each CSC entry: csc_rows[csc_ptr[k]:csc_ptr[k+1]-1]
+    csc_rows::VI32
     n_tot::Int              # n + n_slack (total primal variables)
     m::Int                  # number of constraints
     nnzh::Int               # number of Hessian nonzeros
@@ -18,6 +19,8 @@ struct SparseUniformBatchKKTSystem{T,LS,MT,VI,VI32,OPT,BVS} <: AbstractBatchKKTS
     u_diag::MT              # (nub × batch_size) upper bound diagonals
     l_lower::MT             # (nlb × batch_size) lower bound multipliers
     u_lower::MT             # (nub × batch_size) upper bound multipliers
+    lb_pos::VI32            # (n_tot) position of each variable's lower bound, or 0
+    ub_pos::VI32            # (n_tot) position of each variable's upper bound, or 0
     # Operators for batch SpMV (jtprod! and KKT mul!)
     hess_op::OPT
     jt_op::OPT
@@ -91,9 +94,7 @@ function MadNLP.create_kkt_system(
     aug_com_nzvals = similar(nzVals, nnz_csc, batch_size)
     fill!(aug_com_nzvals, zero(T))
 
-    csc_offsets = similar(aug_csc_map, 1, batch_size)
-    csc_offsets .= (0:(batch_size-1))' .* nnz_csc
-    batch_csc_map = vec(aug_csc_map .+ csc_offsets)
+    csc_ptr, csc_rows = _segments(aug_csc_map, nnz_csc)
 
     batch_ls = uniformbatch_linear_solver(
         aug_com,
@@ -130,7 +131,8 @@ function MadNLP.create_kkt_system(
         batch_size,
         batch_views,
         aug_com_nzvals,
-        batch_csc_map,
+        csc_ptr,
+        csc_rows,
         n_tot,
         m,
         n_hess,
@@ -139,6 +141,8 @@ function MadNLP.create_kkt_system(
         u_diag,
         l_lower,
         u_lower,
+        _bound_positions(bcb.ind_lb, n_tot),
+        _bound_positions(bcb.ind_ub, n_tot),
         hess_op,
         jt_op,
         j_op,
@@ -160,104 +164,37 @@ function MadNLP.solve_linear_system!(
     return rhs
 end
 
-function _reduce_rhs_batch!(
-    values::AbstractMatrix,
-    ind_lb,
-    lb_off,
-    l_diag,
-    ind_ub,
-    ub_off,
-    u_diag,
-)
-    nlb = length(ind_lb);
-    nub = length(ind_ub);
-    bs = size(values, 2)
-    @inbounds for j = 1:bs, i = 1:nlb
-        values[ind_lb[i], j] -= values[lb_off+i, j] / l_diag[i, j]
-    end
-    @inbounds for j = 1:bs, i = 1:nub
-        values[ind_ub[i], j] -= values[ub_off+i, j] / u_diag[i, j]
-    end
-end
-
-function _finish_aug_solve_batch!(
-    values::AbstractMatrix,
-    ind_lb,
-    lb_off,
-    l_lower,
-    l_diag,
-    ind_ub,
-    ub_off,
-    u_lower,
-    u_diag,
-)
-    nlb = length(ind_lb);
-    nub = length(ind_ub);
-    bs = size(values, 2)
-    @inbounds for j = 1:bs, i = 1:nlb
-        values[lb_off+i, j] =
-            (-values[lb_off+i, j] + l_lower[i, j] * values[ind_lb[i], j]) / l_diag[i, j]
-    end
-    @inbounds for j = 1:bs, i = 1:nub
-        values[ub_off+i, j] =
-            (values[ub_off+i, j] - u_lower[i, j] * values[ind_ub[i], j]) / u_diag[i, j]
-    end
-end
-
-function MadNLP.reduce_rhs!(bkkt::SparseUniformBatchKKTSystem, d::BatchUnreducedKKTVector)
-    lb_off = d.n + d.m
-    _reduce_rhs_batch!(
-        d.values,
-        d.ind_lb,
-        lb_off,
-        bkkt.l_diag,
-        d.ind_ub,
-        lb_off + d.nlb,
-        bkkt.u_diag,
-    )
-    return
-end
-
-function MadNLP.finish_aug_solve!(
-    bkkt::SparseUniformBatchKKTSystem,
-    batch_solver::AbstractBatchMPCSolver,
-)
-    d = batch_solver.d
-    lb_off = d.n + d.m
-    _finish_aug_solve_batch!(
-        d.values,
-        d.ind_lb,
-        lb_off,
-        bkkt.l_lower,
-        bkkt.l_diag,
-        d.ind_ub,
-        lb_off + d.nlb,
-        bkkt.u_lower,
-        bkkt.u_diag,
-    )
-    return
-end
-
+# Solves the unreduced system for `d` through the augmented one: the bound rows
+# are eliminated into the right-hand side of the solver, and recovered from the
+# primal part of its solution.
 function MadNLP.solve_kkt!(
     bkkt::SparseUniformBatchKKTSystem,
     batch_solver::AbstractBatchMPCSolver,
 )
     d = batch_solver.d
-
-    MadNLP.reduce_rhs!(bkkt, d)
-
     rhs = bkkt.rhs_buffer
-    pd_view = MadNLP.primal_dual(d)
-    copyto!(rhs, pd_view)
-    MadNLP.solve_linear_system!(bkkt, rhs)
-    copyto!(pd_view, rhs)
+    n = d.n
+    _rp, _rd = view(rhs, 1:n, :), view(rhs, (n+1):size(rhs, 1), :)
+    lb, ub = bkkt.lb_pos, bkkt.ub_pos
+    @broadcast_group begin
+        _rp .= MadNLP.primal(d) .- (_gather(MadNLP.dual_lb(d), lb) ./ _gather(bkkt.l_diag, lb, 1) .+
+                                    _gather(MadNLP.dual_ub(d), ub) ./ _gather(bkkt.u_diag, ub, 1))
+        _rd .= MadNLP.dual(d)
+    end
 
-    MadNLP.finish_aug_solve!(bkkt, batch_solver)
+    MadNLP.solve_linear_system!(bkkt, rhs)
+
+    _pd, _lb, _ub = MadNLP.primal_dual(d), MadNLP.dual_lb(d), MadNLP.dual_ub(d)
+    @broadcast_group begin
+        _pd .= rhs
+        _lb .= (bkkt.l_lower .* _gather(rhs, d.ind_lb) .- _lb) ./ bkkt.l_diag
+        _ub .= (_ub .- bkkt.u_lower .* _gather(rhs, d.ind_ub)) ./ bkkt.u_diag
+    end
     return
 end
 
 function MadNLP.build_kkt!(bkkt::SparseUniformBatchKKTSystem)
-    MadNLP._transfer!(vec(bkkt.aug_com_nzvals), vec(bkkt.nzVals), bkkt.batch_csc_map)
+    bkkt.aug_com_nzvals .= _SegmentSum(bkkt.nzVals, bkkt.csc_ptr, bkkt.csc_rows)
     return
 end
 

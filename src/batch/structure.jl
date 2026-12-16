@@ -11,7 +11,6 @@ struct UniformBatchWorkspace{
     alpha_zu::MT
     alpha_p::MT
     alpha_d::MT
-    tau::MT
 
     mu_batch::MT
     mu_curr::MT
@@ -36,10 +35,6 @@ struct UniformBatchWorkspace{
 
     _term_gpu::MI64
     _term_cpu::Matrix{Int64}
-    _any_nonregular_gpu::MI64
-    _any_nonregular_cpu::Matrix{Int64}
-    _norm_gpu_w::MT
-    _norm_gpu_p::MT
     _ls_error::MI
 
     active_mask::MT
@@ -71,7 +66,6 @@ function UniformBatchWorkspace(
         MT(undef, 1, batch_size),  # alpha_zl, alpha_zu
         MT(undef, 1, batch_size),
         MT(undef, 1, batch_size),  # alpha_p, alpha_d
-        MT(undef, 1, batch_size),  # tau
         MT(undef, 1, batch_size),
         MT(undef, 1, batch_size),  # mu_batch, mu_curr
         MT(undef, 1, batch_size),
@@ -93,10 +87,6 @@ function UniformBatchWorkspace(
         fill(MadNLP.INITIAL, batch_size),  # status
         similar(_proto, Int64, 1, batch_size),    # _term_gpu
         zeros(Int64, 1, batch_size),  # _term_cpu
-        fill!(similar(_proto, Int64, 1, 1), Int64(MadNLP.REGULAR)),  # _any_nonregular_gpu
-        fill(Int64(MadNLP.REGULAR), 1, 1),  # _any_nonregular_cpu
-        MT(undef, 1, batch_size),  # _norm_gpu_w
-        MT(undef, 1, batch_size),  # _norm_gpu_p
         fill!(similar(_proto, Int32), zero(Int32)),  # _ls_error
         fill!(MT(undef, 1, batch_size), one(T)),  # active_mask
         ones(T, 1, batch_size),                    # active_mask_cpu
@@ -152,8 +142,6 @@ mutable struct UniformBatchMPCSolver{
     bcb::BCB
 end
 
-_get_ind_lb(bs::AbstractBatchMPCSolver) = bs.bcb.ind_lb
-_get_ind_ub(bs::AbstractBatchMPCSolver) = bs.bcb.ind_ub
 active_batch_size(bs::AbstractBatchMPCSolver) =
     local_batch_size(active_view(bs.batch_views))
 
