@@ -202,71 +202,32 @@ function coo_to_csr(A::MadNLP.SparseMatrixCOO)
     return coo_to_csr(A.m, A.n, A.I, A.J, A.V)
 end
 
+"""
+    build_normal_system(n_rows, n_cols, Ap, Aj)
+
+Sparsity pattern of the lower triangle of `A Aᵀ` in CSC format, where `A` is the
+`n_rows × n_cols` matrix with CSR pattern `(Ap, Aj)`. Every diagonal entry is stored.
+
+The pattern comes from MadNLP's symbolic routine for the condensed KKT system, which
+lists the pairs of rows that share each column of `A`. Its cost grows with the sum over
+the columns of `nnz(column)²`, not with `n_rows²`.
+"""
 function build_normal_system(
     n_rows,
     n_cols,
-    Jtp::AbstractVector{Ti},
-    Jtj::AbstractVector{Ti},
+    Ap::AbstractVector{Ti},
+    Aj::AbstractVector{Ti},
 ) where {Ti}
-    Cp = zeros(Ti, n_rows + 1)
-    xb = zeros(UInt8, n_cols)
-
-    # Count nonzeros per rows
-    nnz = 0
-    @inbounds for i = 1:n_rows
-        for c = Jtp[i]:(Jtp[i+1]-1)
-            j = Jtj[c]
-            xb[j] = UInt8(1)
-        end
-        # JᵀJ is symmetric, store only lower triangular part
-        for j = i:n_rows
-            for c = Jtp[j]:(Jtp[j+1]-1)
-                k = Jtj[c]
-                if xb[k] == 1
-                    nnz += 1
-                    Cp[i] += 1
-                    break
-                end
-            end
-        end
-        # Reset to 0
-        for c = Jtp[i]:(Jtp[i+1]-1)
-            xb[Jtj[c]] = UInt8(0)
+    rows = similar(Aj)
+    @inbounds for i in 1:n_rows
+        for c in Ap[i]:Ap[i+1]-1
+            rows[c] = i
         end
     end
-    # cumsum the nnz per row to get Bp
-    cumsum = 1
-    @inbounds for i = 1:n_rows
-        tmp = Cp[i]
-        Cp[i] = cumsum
-        cumsum += tmp
-    end
-    Cp[n_rows+1] = nnz + 1
-
-    Cj = zeros(Ti, nnz)
-    cnt = 0
-    @inbounds for i = 1:n_rows
-        for c = Jtp[i]:(Jtp[i+1]-1)
-            j = Jtj[c]
-            xb[j] = UInt8(1)
-        end
-        # JᵀJ is symmetric, store only lower triangular part
-        for j = i:n_rows
-            for c = Jtp[j]:(Jtp[j+1]-1)
-                k = Jtj[c]
-                if xb[k] == 1
-                    cnt += 1
-                    Cj[cnt] = j
-                    break
-                end
-            end
-        end
-        for c = Jtp[i]:(Jtp[i+1]-1)
-            xb[Jtj[c]] = UInt8(0)
-        end
-    end
-
-    return (Cp, Cj)
+    A = SparseArrays.sparse(rows, Aj, ones(length(Aj)), n_rows, n_cols)
+    H = SparseArrays.spzeros(Float64, Ti, n_rows, n_rows)
+    C, _, _, _ = MadNLP.build_condensed_aug_symbolic(H, A)
+    return (convert(Vector{Ti}, C.colptr), convert(Vector{Ti}, C.rowval))
 end
 
 function assemble_normal_system!(

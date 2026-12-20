@@ -596,6 +596,22 @@ end
     end
 end
 
+@testset "Pattern of the normal system" begin
+    # Lower triangle of A Aᵀ with every diagonal entry, built without comparing every
+    # pair of rows. The last row of A is empty.
+    m, n = 40, 60
+    A = sprand(m, n, 0.05)
+    A[m, :] .= 0
+    dropzeros!(A)
+    At = sparse(A')
+    Cp, Cj = MadIPM.build_normal_system(m, n, Int32.(At.colptr), Int32.(At.rowval))
+    C = SparseMatrixCSC(m, m, Int.(Cp), Int.(Cj), ones(length(Cj)))
+    expected = (tril(A * A') .!= 0) .| sparse(1:m, 1:m, true, m, m)
+    @test nnz(expected) > m
+    @test (C .!= 0) == expected
+    @test all(issorted(view(Cj, Cp[j]:(Cp[j+1]-1))) for j in 1:m)
+end
+
 @testset "Fixed variable with MakeParameter" begin
     solver = MadIPM.MPCSolver(
         QuadraticModel(
